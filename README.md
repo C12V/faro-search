@@ -1,5 +1,7 @@
 # faro-search
 
+[![CI](https://github.com/C12V/faro-search/actions/workflows/ci.yml/badge.svg)](https://github.com/C12V/faro-search/actions/workflows/ci.yml)
+
 Motor local de busca híbrida em documentos pessoais escrito em C++20 puro, sem dependências externas de compilação ou execução. Indexa e consulta arquivos PDF, DOCX, ODT, EPUB, Markdown, HTML, CSV, JSON, texto plano e código-fonte com latência na casa de dezenas a centenas de microssegundos, tolerância a erros de digitação, correspondência exata de frases e interface web local servida exclusivamente em loopback (`127.0.0.1`).
 
 ## Arquitetura
