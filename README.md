@@ -82,4 +82,4 @@ Resultados obtidos localmente (`g++ 14.2.0`, x86_64 com AVX2, 0 avisos de compil
 
 ## Licença
 
-MIT License (c) 2026 Carlos. Consulte [LICENSE](LICENSE).
+Apache License 2.0 — Copyright (c) 2026 Carlos (C12V). Consulte [LICENSE](LICENSE) e [NOTICE](NOTICE).
