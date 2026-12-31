@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build faro
+        run: make all
+      - name: Run AVX2 test suite
+        run: make test
+      - name: Run scalar fallback test suite
+        run: make test-scalar
+      - name: Run benchmark suite
+        run: ./build/faro bench --docs 5000
