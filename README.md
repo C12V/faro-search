@@ -30,8 +30,8 @@ make bench
 ```
 
 - `make all` compila `build/faro` com `-std=c++20 -O3 -Wall -Wextra -Wpedantic -pthread` (habilita `-mavx2` quando disponível em `/proc/cpuinfo`).
-- `make test` executa as 36 verificações com caminho AVX2 ativo (incluindo integração TCP real contra o servidor HTTP em porta efêmera).
-- `make test-scalar` recompila e executa as mesmas 36 verificações com `-DNO_AVX2`, confirmando equivalência do caminho escalar.
+- `make test` executa as 41 verificações com caminho AVX2 ativo (incluindo integração TCP real contra o servidor HTTP em porta efêmera e regressões de segurança/UTF-8).
+- `make test-scalar` recompila e executa as mesmas 41 verificações com `-DNO_AVX2`, confirmando equivalência do caminho escalar.
 - `make clean` remove o diretório `build/`.
 
 ## Uso pela Linha de Comando
@@ -74,8 +74,9 @@ Resultados obtidos localmente (`g++ 14.2.0`, x86_64 com AVX2, 0 avisos de compil
 
 ### Suíte de Testes
 
-- `make test` (AVX2): `36/36` aprovados (`220/220` paridade exata BMW vs BM25F, `avg_skip_ratio=59.8%`).
-- `make test-scalar` (`-DNO_AVX2`): `36/36` aprovados (`220/220` paridade exata BMW vs BM25F, `avg_skip_ratio=59.8%`).
+- `make test` (AVX2): `41/41` aprovados (`220/220` paridade exata BMW vs BM25F, `avg_skip_ratio=59.8%`).
+- `make test-scalar` (`-DNO_AVX2`): `41/41` aprovados (`220/220` paridade exata BMW vs BM25F, `avg_skip_ratio=59.8%`).
+- Build com `-fsanitize=address,undefined`: `41/41` aprovados sem erros de memória ou comportamento indefinido.
 
 ## Licença
 

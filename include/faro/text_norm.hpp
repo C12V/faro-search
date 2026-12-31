@@ -14,6 +14,9 @@ struct TermPos {
 };
 
 std::string normalize_utf8(std::string_view input);
+void normalize_utf8_with_map(std::string_view input,
+                             std::string& out_norm,
+                             std::vector<std::size_t>& norm_to_orig);
 std::string light_stem(std::string_view term);
 std::vector<std::string> tokenize(std::string_view input, bool code_aware = false);
 std::vector<TermPos> tokenize_with_pos(std::string_view input, bool code_aware = false);

@@ -79,6 +79,11 @@ struct BmwCursor {
 
     void decode_current_block() {
         const BmwBlock& b = list->blocks[block_idx];
+        if (b.count == 0 || b.count > kBmwBlockSize) {
+            exhausted = true;
+            cur_doc = std::numeric_limits<std::uint32_t>::max();
+            return;
+        }
         const std::uint32_t prev_base = (block_idx == 0) ? 0u : list->blocks[block_idx - 1].max_doc_id;
         streamvbyte_decode_delta(
             list->doc_keys.data() + b.doc_keys_off,
@@ -167,10 +172,23 @@ std::string make_preview(const RawDocInput& raw) {
     }
     p.append(raw.body);
     if (p.size() > kMaxPreviewBytes) {
-        p.resize(kMaxPreviewBytes);
-        while (!p.empty() && (static_cast<std::uint8_t>(p.back()) & 0xC0u) == 0x80u) {
-            p.pop_back();
+        std::size_t cut = kMaxPreviewBytes;
+        while (cut > 0 && (static_cast<std::uint8_t>(p[cut]) & 0xC0u) == 0x80u) {
+            --cut;
         }
+        if (cut > 0) {
+            std::size_t lead = cut - 1;
+            while (lead > 0 && (static_cast<std::uint8_t>(p[lead]) & 0xC0u) == 0x80u) {
+                --lead;
+            }
+            const auto b0 = static_cast<std::uint8_t>(p[lead]);
+            std::size_t need = 1u;
+            if ((b0 & 0xE0u) == 0xC0u) need = 2u;
+            else if ((b0 & 0xF0u) == 0xE0u) need = 3u;
+            else if ((b0 & 0xF8u) == 0xF0u) need = 4u;
+            if (lead + need > cut) cut = lead;
+        }
+        p.resize(cut);
     }
     return p;
 }
@@ -418,6 +436,7 @@ std::vector<SearchHit> BmwIndex::search_bmw(const std::vector<std::string>& quer
             sscores.reserve(c.list->blocks[0].count);
             for (std::uint32_t j = 0; j < c.list->blocks[0].count; ++j) {
                 const std::uint32_t did = c.doc_buf[j];
+                if (did >= docs_.size()) continue;
                 if (!docs_[did].tombstone) {
                     sscores.push_back(bm25_score(c.tf_buf[j], docs_[did].weighted_len, c.list->idf));
                 }
@@ -432,7 +451,7 @@ std::vector<SearchHit> BmwIndex::search_bmw(const std::vector<std::string>& quer
 
     std::priority_queue<SearchHit, std::vector<SearchHit>, HitGreater> heap;
     auto push_hit = [&](std::uint32_t doc_id, float score) {
-        if (docs_[doc_id].tombstone) return;
+        if (doc_id >= docs_.size() || docs_[doc_id].tombstone) return;
         if (allowed_mask && (doc_id >= allowed_mask->size() || !(*allowed_mask)[doc_id])) return;
         if (heap.size() < top_k) {
             heap.push({doc_id, score});
@@ -476,6 +495,12 @@ std::vector<SearchHit> BmwIndex::search_bmw(const std::vector<std::string>& quer
             }
             if (can_prune && block_ub < theta - kTieEps) {
                 cursors[0].skip_to_geq(pivot_doc + 1);
+                continue;
+            }
+            if (pivot_doc >= docs_.size()) {
+                for (std::size_t i = 0; i < active && cursors[i].cur_doc == pivot_doc; ++i) {
+                    cursors[i].next();
+                }
                 continue;
             }
             double score = 0.0;
@@ -559,7 +584,7 @@ std::vector<SearchHit> BmwIndex::search_exhaustive(const std::vector<std::string
             ++tel.blocks_decoded;
             for (std::uint32_t i = 0; i < b.count; ++i) {
                 const std::uint32_t did = ids[i];
-                if (docs_[did].tombstone) continue;
+                if (did >= docs_.size() || docs_[did].tombstone) continue;
                 if (allowed_mask && (did >= allowed_mask->size() || !(*allowed_mask)[did])) continue;
                 acc[did] += static_cast<double>(bm25_score(tfs[i], docs_[did].weighted_len, pl.idf));
             }
@@ -596,7 +621,7 @@ std::vector<SearchHit> BmwIndex::search_trigrams(const std::string& query_norm,
         if (it == trigrams_.end()) continue;
         if (it->second.size() > docs_.size() / 2 + 128) continue;
         for (std::uint32_t did : it->second) {
-            if (docs_[did].tombstone) continue;
+            if (did >= docs_.size() || docs_[did].tombstone) continue;
             if (allowed_mask && (did >= allowed_mask->size() || !(*allowed_mask)[did])) continue;
             overlap[did]++;
         }

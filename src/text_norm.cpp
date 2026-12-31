@@ -125,6 +125,22 @@ std::string normalize_utf8(std::string_view input) {
     return out;
 }
 
+void normalize_utf8_with_map(std::string_view input,
+                             std::string& out_norm,
+                             std::vector<std::size_t>& norm_to_orig) {
+    out_norm.clear();
+    norm_to_orig.clear();
+    out_norm.reserve(input.size());
+    norm_to_orig.reserve(input.size());
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const std::size_t orig_off = i;
+        const std::uint32_t cp = decode_utf8(input.data(), input.size(), i);
+        out_norm.push_back(fold_codepoint(cp));
+        norm_to_orig.push_back(orig_off);
+    }
+}
+
 std::string light_stem(std::string_view term) {
     if (term.size() <= 4) return std::string(term);
     static constexpr const char* kSuffixes[] = {

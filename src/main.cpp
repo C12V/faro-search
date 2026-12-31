@@ -59,7 +59,7 @@ int cmd_index(const std::string& dir, const std::string& out_path, std::size_t t
     }
 
     std::vector<faro::RawDocInput> docs(files.size());
-    std::vector<bool> ok(files.size(), false);
+    std::vector<std::uint8_t> ok(files.size(), 0u);
     faro::parallel_for_chunks(files.size(), threads, [&](std::size_t i, std::size_t) {
         const auto& p = files[i];
         auto ext_doc = faro::extract_document_file(p.string());
@@ -76,7 +76,7 @@ int cmd_index(const std::string& dir, const std::string& out_path, std::size_t t
         docs[i].file_size = fsz;
         docs[i].mtime = mtime;
         docs[i].content_hash = faro::fnv1a_64(ext_doc.body.data(), ext_doc.body.size());
-        ok[i] = true;
+        ok[i] = 1u;
     });
 
     std::vector<faro::RawDocInput> valid;

@@ -10,6 +10,7 @@
 #include <netinet/in.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -42,7 +43,8 @@ constexpr const char* kIndexHtml = R"HTML(<!doctype html>
     </header>
 
     <section class="search-panel">
-      <input id="q" type="search" placeholder='Buscar documentos, "frase exata", ext:pdf, path:docs/, -rascunho...' autocomplete="off" autofocus>
+      <label class="search-hint" for="q">Buscar documentos, "frase exata", ext:pdf, path:docs/, -rascunho</label>
+      <input id="q" type="search" aria-label="Consulta de busca" autocomplete="off" autofocus>
       <div class="chips" id="chips"></div>
       <div class="telemetry" id="telemetry">Carregando estatísticas do índice...</div>
     </section>
@@ -100,6 +102,7 @@ button, select {
 }
 button:hover, select:hover { border-color: var(--accent); }
 .search-panel { margin-bottom: 20px; }
+.search-hint { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; letter-spacing: 0.01em; }
 #q {
   width: 100%; font-size: 18px; padding: 14px 16px;
   border: 1.5px solid var(--ink); background: var(--surface); color: var(--ink);
@@ -159,21 +162,31 @@ constexpr const char* kAppJs = R"JS((() => {
     document.documentElement.classList.toggle("dark");
   });
 
-  function esc(s) {
-    return String(s).replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
-    }[c]));
-  }
-
-  function highlight(text, terms) {
-    let html = esc(text);
-    const uniq = Array.from(new Set(terms || [])).filter((t) => t.length >= 2);
-    uniq.sort((a, b) => b.length - a.length);
-    for (const t of uniq) {
-      const re = new RegExp("(" + t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")", "ig");
-      html = html.replace(re, "<mark>$1</mark>");
+  function appendHighlighted(container, text, terms) {
+    const src = String(text || "");
+    const uniq = Array.from(new Set(terms || [])).filter((t) => t && t.length >= 2);
+    if (uniq.length === 0) {
+      container.appendChild(document.createTextNode(src));
+      return;
     }
-    return html;
+    uniq.sort((a, b) => b.length - a.length);
+    const escaped = uniq.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const re = new RegExp("(" + escaped.join("|") + ")", "ig");
+    let last = 0;
+    let m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) {
+        container.appendChild(document.createTextNode(src.slice(last, m.index)));
+      }
+      const mark = document.createElement("mark");
+      mark.textContent = m[0];
+      container.appendChild(mark);
+      last = m.index + m[0].length;
+      if (m[0].length === 0) re.lastIndex++;
+    }
+    if (last < src.length) {
+      container.appendChild(document.createTextNode(src.slice(last)));
+    }
   }
 
   async function loadStats() {
@@ -181,19 +194,20 @@ constexpr const char* kAppJs = R"JS((() => {
     const st = await r.json();
     statsText = `${st.live_docs} docs · ${st.vocab_size} termos · ${st.total_blocks} blocos BMW · StreamVByte ${st.compression_ratio.toFixed(2)}x`;
     telEl.textContent = statsText;
-    chipsEl.innerHTML = "";
     const all = document.createElement("button");
     all.className = "chip active";
     all.textContent = `todos (${st.live_docs})`;
     all.onclick = () => { activeExt = ""; updateChips(all); runSearch(); };
-    chipsEl.appendChild(all);
+    const frag = document.createDocumentFragment();
+    frag.appendChild(all);
     for (const [ext, cnt] of Object.entries(st.exts || {})) {
       const b = document.createElement("button");
       b.className = "chip";
       b.textContent = `${ext} (${cnt})`;
       b.onclick = () => { activeExt = ext; updateChips(b); runSearch(); };
-      chipsEl.appendChild(b);
+      frag.appendChild(b);
     }
+    chipsEl.replaceChildren(frag);
   }
 
   function updateChips(selected) {
@@ -207,13 +221,20 @@ constexpr const char* kAppJs = R"JS((() => {
     const r = await fetch(`/api/doc?id=${encodeURIComponent(id)}`);
     if (!r.ok) return;
     const d = await r.json();
-    prevEl.innerHTML = `<h2>${esc(d.title)}</h2><div class="hit-path">${esc(d.path)}</div><pre>${esc(d.preview)}</pre>`;
+    const h2 = document.createElement("h2");
+    h2.textContent = d.title;
+    const pathDiv = document.createElement("div");
+    pathDiv.className = "hit-path";
+    pathDiv.textContent = d.path;
+    const pre = document.createElement("pre");
+    pre.textContent = d.preview;
+    prevEl.replaceChildren(h2, pathDiv, pre);
   }
 
   async function runSearch() {
     const raw = qEl.value.trim();
     if (!raw) {
-      resEl.innerHTML = "";
+      resEl.replaceChildren();
       telEl.textContent = statsText;
       return;
     }
@@ -228,19 +249,36 @@ constexpr const char* kAppJs = R"JS((() => {
       `BMW blocos ${t.blocks_decoded}/${t.blocks_total} (${t.skip_ratio_pct.toFixed(1)}% pulados)` +
       (fz ? ` · correções: ${fz}` : "");
 
-    resEl.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    let firstNode = null;
     data.results.forEach((hit, idx) => {
       const div = document.createElement("article");
       div.className = "hit";
-      div.innerHTML =
-        `<div class="hit-head"><span class="hit-title">${esc(hit.title)}</span>` +
-        `<span class="hit-ext">${esc(hit.ext)} · ${hit.score.toFixed(4)}</span></div>` +
-        `<div class="hit-path">${esc(hit.path)}</div>` +
-        `<div class="hit-snippet">${highlight(hit.snippet, hit.matched_terms)}</div>`;
+      const head = document.createElement("div");
+      head.className = "hit-head";
+      const title = document.createElement("span");
+      title.className = "hit-title";
+      title.textContent = hit.title;
+      const ext = document.createElement("span");
+      ext.className = "hit-ext";
+      ext.textContent = `${hit.ext} · ${hit.score.toFixed(4)}`;
+      head.appendChild(title);
+      head.appendChild(ext);
+      const pathDiv = document.createElement("div");
+      pathDiv.className = "hit-path";
+      pathDiv.textContent = hit.path;
+      const snip = document.createElement("div");
+      snip.className = "hit-snippet";
+      appendHighlighted(snip, hit.snippet, hit.matched_terms);
+      div.appendChild(head);
+      div.appendChild(pathDiv);
+      div.appendChild(snip);
       div.onclick = () => openDoc(hit.doc_id, div);
-      resEl.appendChild(div);
-      if (idx === 0) openDoc(hit.doc_id, div);
+      frag.appendChild(div);
+      if (idx === 0) firstNode = { id: hit.doc_id, node: div };
     });
+    resEl.replaceChildren(frag);
+    if (firstNode) openDoc(firstNode.id, firstNode.node);
   }
 
   qEl.addEventListener("input", () => {
@@ -376,9 +414,31 @@ void HttpServer::stop() noexcept {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
+    q_cv_.notify_all();
 }
 
 void HttpServer::serve_forever() {
+    constexpr std::size_t kWorkers = 4;
+    constexpr std::size_t kMaxQueue = 64;
+    std::vector<std::thread> workers;
+    workers.reserve(kWorkers);
+    for (std::size_t i = 0; i < kWorkers; ++i) {
+        workers.emplace_back([this]() {
+            while (true) {
+                int cfd = -1;
+                {
+                    std::unique_lock<std::mutex> lk(q_mtx_);
+                    q_cv_.wait(lk, [this]() { return !running_.load() || !conn_q_.empty(); });
+                    if (conn_q_.empty() && !running_.load()) return;
+                    cfd = conn_q_.front();
+                    conn_q_.pop();
+                }
+                handle_client(cfd);
+                ::close(cfd);
+            }
+        });
+    }
+
     while (running_.load()) {
         sockaddr_in caddr{};
         socklen_t clen = sizeof(caddr);
@@ -387,8 +447,29 @@ void HttpServer::serve_forever() {
             if (!running_.load()) break;
             continue;
         }
-        handle_client(cfd);
-        ::close(cfd);
+        timeval tv{2, 0};
+        ::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        bool queued = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mtx_);
+            if (running_.load() && conn_q_.size() < kMaxQueue) {
+                conn_q_.push(cfd);
+                queued = true;
+            }
+        }
+        if (queued) q_cv_.notify_one();
+        else ::close(cfd);
+    }
+
+    q_cv_.notify_all();
+    for (auto& w : workers) {
+        if (w.joinable()) w.join();
+    }
+    std::lock_guard<std::mutex> lk(q_mtx_);
+    while (!conn_q_.empty()) {
+        ::close(conn_q_.front());
+        conn_q_.pop();
     }
 }
 
@@ -489,9 +570,20 @@ std::string HttpServer::route_get(const std::string& target, std::string& conten
             status = 400;
             return "{\"error\":\"missing id\"}";
         }
-        char* endp = nullptr;
-        const unsigned long id = std::strtoul(it->second.c_str(), &endp, 10);
-        if (!endp || *endp != '\0' || id >= idx_.doc_count() || idx_.doc(id).tombstone) {
+        const std::string& s_id = it->second;
+        bool valid_digits = true;
+        std::size_t id = 0;
+        for (char c : s_id) {
+            if (c < '0' || c > '9') { valid_digits = false; break; }
+            const std::size_t d = static_cast<std::size_t>(c - '0');
+            if (id > (static_cast<std::size_t>(-1) - d) / 10u) { valid_digits = false; break; }
+            id = id * 10u + d;
+        }
+        if (!valid_digits) {
+            status = 400;
+            return "{\"error\":\"invalid id\"}";
+        }
+        if (id >= idx_.doc_count() || idx_.doc(id).tombstone) {
             status = 404;
             return "{\"error\":\"document not found\"}";
         }
@@ -513,26 +605,41 @@ std::string HttpServer::route_get(const std::string& target, std::string& conten
 
 void HttpServer::handle_client(int fd) {
     char buf[8192];
-    const ssize_t n = ::recv(fd, buf, sizeof(buf) - 1, 0);
-    if (n <= 0) return;
-    buf[n] = '\0';
-
-    std::string req(buf, static_cast<std::size_t>(n));
-    const std::size_t eol = req.find("\r\n");
-    const std::string line = (eol == std::string::npos) ? req : req.substr(0, eol);
-    std::istringstream iss(line);
-    std::string method, target;
-    iss >> method >> target;
+    std::size_t got = 0;
+    std::size_t hdr_end = std::string::npos;
+    std::string req;
+    while (got < sizeof(buf) - 1) {
+        const ssize_t n = ::recv(fd, buf + got, sizeof(buf) - 1 - got, 0);
+        if (n <= 0) break;
+        got += static_cast<std::size_t>(n);
+        buf[got] = '\0';
+        req.assign(buf, got);
+        hdr_end = req.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) break;
+    }
+    if (got == 0) return;
 
     int status = 200;
-    std::string ctype = "text/plain; charset=utf-8";
+    std::string ctype = "application/json; charset=utf-8";
     std::string body;
-    if (method != "GET") {
-        status = 405;
-        ctype = "application/json; charset=utf-8";
-        body = "{\"error\":\"method not allowed\"}";
+    const std::size_t eol = req.find("\r\n");
+    if (eol == std::string::npos || hdr_end == std::string::npos) {
+        status = 400;
+        body = "{\"error\":\"malformed request\"}";
     } else {
-        body = route_get(target, ctype, status);
+        const std::string line = req.substr(0, eol);
+        std::istringstream iss(line);
+        std::string method, target, version;
+        iss >> method >> target >> version;
+        if (method.empty() || target.empty() || version.empty() || !version.starts_with("HTTP/1.")) {
+            status = 400;
+            body = "{\"error\":\"malformed request line\"}";
+        } else if (method != "GET") {
+            status = 405;
+            body = "{\"error\":\"method not allowed\"}";
+        } else {
+            body = route_get(target, ctype, status);
+        }
     }
 
     std::ostringstream hdr;
@@ -540,7 +647,7 @@ void HttpServer::handle_client(int fd) {
         << "Content-Type: " << ctype << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n"
-        << "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'\r\n"
+        << "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'\r\n"
         << "X-Content-Type-Options: nosniff\r\n"
         << "X-Frame-Options: DENY\r\n"
         << "Referrer-Policy: no-referrer\r\n"

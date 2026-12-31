@@ -96,8 +96,10 @@ std::string build_snippet(const std::string& text,
                           const std::vector<std::string>& terms,
                           std::size_t max_len) {
     if (text.empty()) return {};
-    const std::string norm = normalize_utf8(text);
-    std::size_t best_pos = 0;
+    std::string norm;
+    std::vector<std::size_t> norm_to_orig;
+    normalize_utf8_with_map(text, norm, norm_to_orig);
+    std::size_t best_norm_pos = 0;
     std::size_t best_hits = 0;
 
     if (!terms.empty()) {
@@ -119,11 +121,15 @@ std::string build_snippet(const std::string& text,
             const std::size_t span = right - left + 1;
             if (span > best_hits) {
                 best_hits = span;
-                best_pos = hits[left] > 40 ? hits[left] - 40 : 0;
+                best_norm_pos = hits[left] > 40 ? hits[left] - 40 : 0;
             }
         }
     }
 
+    std::size_t best_pos = 0;
+    if (best_norm_pos > 0 && best_norm_pos < norm_to_orig.size()) {
+        best_pos = norm_to_orig[best_norm_pos];
+    }
     if (best_pos > 0) {
         while (best_pos < text.size() && (static_cast<std::uint8_t>(text[best_pos]) & 0xC0u) == 0x80u) {
             ++best_pos;
@@ -133,8 +139,22 @@ std::string build_snippet(const std::string& text,
     }
 
     std::size_t end = std::min(text.size(), best_pos + max_len);
-    while (end > best_pos && end < text.size() && (static_cast<std::uint8_t>(text[end]) & 0xC0u) == 0x80u) {
-        --end;
+    if (end < text.size()) {
+        while (end > best_pos && (static_cast<std::uint8_t>(text[end]) & 0xC0u) == 0x80u) {
+            --end;
+        }
+        if (end > best_pos) {
+            std::size_t lead = end - 1;
+            while (lead > best_pos && (static_cast<std::uint8_t>(text[lead]) & 0xC0u) == 0x80u) {
+                --lead;
+            }
+            const auto b0 = static_cast<std::uint8_t>(text[lead]);
+            std::size_t need = 1u;
+            if ((b0 & 0xE0u) == 0xC0u) need = 2u;
+            else if ((b0 & 0xF0u) == 0xE0u) need = 3u;
+            else if ((b0 & 0xF8u) == 0xF0u) need = 4u;
+            if (lead + need > end) end = lead;
+        }
     }
 
     std::string out;

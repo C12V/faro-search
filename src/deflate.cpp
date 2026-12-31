@@ -350,10 +350,9 @@ void write_fixed_match(BitWriter& bw, std::size_t len, std::size_t dist) {
     }
 }
 
-}
-
-bool deflate_inflate(const std::uint8_t* src, std::size_t src_len,
-                     std::vector<std::uint8_t>& out, std::size_t max_out, std::string* err) {
+bool deflate_inflate_ex(const std::uint8_t* src, std::size_t src_len,
+                        std::vector<std::uint8_t>& out, std::size_t max_out,
+                        std::size_t* consumed, std::string* err) {
     out.clear();
     BitReader br{src, src_len, 0, 0, 0};
     std::uint32_t bfinal = 0;
@@ -400,7 +399,18 @@ bool deflate_inflate(const std::uint8_t* src, std::size_t src_len,
             return false;
         }
     } while (!bfinal);
+    if (consumed) {
+        br.align_byte();
+        *consumed = br.pos - static_cast<std::size_t>(br.bits / 8);
+    }
     return true;
+}
+
+}
+
+bool deflate_inflate(const std::uint8_t* src, std::size_t src_len,
+                     std::vector<std::uint8_t>& out, std::size_t max_out, std::string* err) {
+    return deflate_inflate_ex(src, src_len, out, max_out, nullptr, err);
 }
 
 bool zlib_inflate(const std::uint8_t* src, std::size_t src_len,
@@ -423,11 +433,15 @@ bool zlib_inflate(const std::uint8_t* src, std::size_t src_len,
         if (err) *err = "preset zlib dictionary not supported";
         return false;
     }
-    const std::size_t payload_len = src_len - 6;
-    if (!deflate_inflate(src + 2, payload_len, out, max_out, err)) {
+    std::size_t consumed = 0;
+    if (!deflate_inflate_ex(src + 2, src_len - 2, out, max_out, &consumed, err)) {
         return false;
     }
-    const std::size_t t = src_len - 4;
+    if (2u + consumed + 4u > src_len) {
+        if (err) *err = "truncated zlib Adler-32 trailer";
+        return false;
+    }
+    const std::size_t t = 2u + consumed;
     const std::uint32_t expected =
         (static_cast<std::uint32_t>(src[t]) << 24) |
         (static_cast<std::uint32_t>(src[t + 1]) << 16) |

@@ -261,7 +261,7 @@ void parse_tounicode_cmap(const std::string& text,
         if (end == std::string::npos) break;
         std::size_t p = pos + 11;
         std::string src, dst;
-        while (p < end && next_hex(p, src) && p <= end && next_hex(p, dst)) {
+        while (p < end && cmap.size() < 65536u && next_hex(p, src) && p <= end && next_hex(p, dst)) {
             if (src.size() >= 4) code_bytes = 2;
             cmap[parse_hex_u32(src)] = utf16be_hex_to_utf8(dst);
         }
@@ -279,12 +279,23 @@ void parse_tounicode_cmap(const std::string& text,
             const std::uint32_t hi = parse_hex_u32(hi_s);
             if (lo_s.size() >= 4) code_bytes = 2;
             while (p < end && std::isspace(static_cast<unsigned char>(text[p]))) ++p;
+            if (hi < lo || cmap.size() >= 65536u) {
+                if (p < end && text[p] == '[') {
+                    const std::size_t arr_end = text.find(']', p);
+                    if (arr_end == std::string::npos) break;
+                    p = arr_end + 1;
+                } else {
+                    std::string skip_d;
+                    if (!next_hex(p, skip_d)) break;
+                }
+                continue;
+            }
             if (p < end && text[p] == '[') {
                 const std::size_t arr_end = text.find(']', p);
                 if (arr_end == std::string::npos) break;
                 std::size_t ap = p + 1;
                 std::string d;
-                for (std::uint32_t c = lo; c <= hi && ap < arr_end && next_hex(ap, d); ++c) {
+                for (std::uint32_t c = lo; c <= hi && ap < arr_end && cmap.size() < 65536u && next_hex(ap, d); ++c) {
                     cmap[c] = utf16be_hex_to_utf8(d);
                 }
                 p = arr_end + 1;
@@ -293,7 +304,7 @@ void parse_tounicode_cmap(const std::string& text,
                 if (!next_hex(p, d_s)) break;
                 const std::uint32_t base = parse_hex_u32(d_s);
                 const std::uint32_t span = std::min<std::uint32_t>(hi - lo, 4096u);
-                for (std::uint32_t off = 0; off <= span; ++off) {
+                for (std::uint32_t off = 0; off <= span && cmap.size() < 65536u; ++off) {
                     std::string u;
                     append_utf8_cp(u, base + off);
                     cmap[lo + off] = std::move(u);
@@ -339,7 +350,8 @@ void extract_bt_et(const std::string& content,
                 ++p;
                 int val = 0;
                 while (p < end && std::isdigit(static_cast<unsigned char>(content[p]))) {
-                    val = val * 10 + (content[p++] - '0');
+                    if (val < 1000000) val = val * 10 + (content[p] - '0');
+                    ++p;
                 }
                 if (val >= 120 && !out.empty() && out.back() != ' ' && out.back() != '\n') out.push_back(' ');
             } else {
@@ -378,10 +390,10 @@ std::vector<ZipEntry> zip_list_entries(const std::uint8_t* data, std::size_t len
     }
     if (eocd == std::string::npos) return entries;
     const std::uint16_t count = rd16(data + eocd + 10);
-    const std::uint32_t cd_off = rd32(data + eocd + 16);
+    const std::size_t cd_off = rd32(data + eocd + 16);
     std::size_t p = cd_off;
     entries.reserve(count);
-    for (std::uint16_t i = 0; i < count && p + 46 <= len; ++i) {
+    for (std::uint16_t i = 0; i < count && p <= len && len - p >= 46u; ++i) {
         if (rd32(data + p) != 0x02014B50u) break;
         ZipEntry e;
         e.method = rd16(data + p + 10);
@@ -392,10 +404,12 @@ std::vector<ZipEntry> zip_list_entries(const std::uint8_t* data, std::size_t len
         const std::uint16_t extra_len = rd16(data + p + 30);
         const std::uint16_t comm_len = rd16(data + p + 32);
         e.local_offset = rd32(data + p + 42);
-        if (p + 46 + name_len > len) break;
+        if (name_len > len - p - 46u) break;
         e.name.assign(reinterpret_cast<const char*>(data + p + 46), name_len);
         entries.push_back(std::move(e));
-        p += 46u + name_len + extra_len + comm_len;
+        const std::size_t step = 46u + name_len + extra_len + comm_len;
+        if (step > len - p) break;
+        p += step;
     }
     return entries;
 }
@@ -403,19 +417,24 @@ std::vector<ZipEntry> zip_list_entries(const std::uint8_t* data, std::size_t len
 bool zip_extract_entry(const std::uint8_t* data, std::size_t len,
                        const ZipEntry& entry, std::vector<std::uint8_t>& out, std::string* err) {
     out.clear();
-    if (entry.local_offset + 30u > len) {
+    const std::size_t loff = entry.local_offset;
+    if (loff > len || len - loff < 30u) {
         if (err) *err = "invalid ZIP local header offset";
         return false;
     }
-    const std::uint8_t* lh = data + entry.local_offset;
+    const std::uint8_t* lh = data + loff;
     if (rd32(lh) != 0x04034B50u) {
         if (err) *err = "invalid ZIP local header signature";
         return false;
     }
-    const std::uint16_t name_len = rd16(lh + 26);
-    const std::uint16_t extra_len = rd16(lh + 28);
-    const std::size_t pay_off = entry.local_offset + 30u + name_len + extra_len;
-    if (pay_off + entry.comp_size > len) {
+    const std::size_t name_len = rd16(lh + 26);
+    const std::size_t extra_len = rd16(lh + 28);
+    if (len - loff - 30u < name_len + extra_len) {
+        if (err) *err = "truncated ZIP local header";
+        return false;
+    }
+    const std::size_t pay_off = loff + 30u + name_len + extra_len;
+    if (entry.comp_size > len - pay_off) {
         if (err) *err = "truncated ZIP entry payload";
         return false;
     }
@@ -543,8 +562,11 @@ ExtractedDocument extract_odt_bytes(const std::uint8_t* data, std::size_t len) {
 ExtractedDocument extract_epub_bytes(const std::uint8_t* data, std::size_t len) {
     ExtractedDocument doc;
     doc.ext = "epub";
+    constexpr std::size_t kMaxTotalBytes = 32u * 1024u * 1024u;
+    std::size_t total_bytes = 0;
     const auto entries = zip_list_entries(data, len);
     for (const auto& e : entries) {
+        if (total_bytes >= kMaxTotalBytes) break;
         const std::string nl = to_lower_ascii(e.name);
         if (nl.ends_with(".xhtml") || nl.ends_with(".html") || nl.ends_with(".htm")) {
             std::vector<std::uint8_t> html;
@@ -552,11 +574,14 @@ ExtractedDocument extract_epub_bytes(const std::uint8_t* data, std::size_t len) 
                 const auto part = extract_html_text(
                     std::string(reinterpret_cast<const char*>(html.data()), html.size()), {});
                 if (!part.body.empty()) {
-                    if (!doc.body.empty()) doc.body.push_back('\n');
-                    doc.body.append(part.body);
+                    const std::size_t room = kMaxTotalBytes - total_bytes;
+                    const std::size_t take = std::min(room, part.body.size());
+                    if (!doc.body.empty() && take > 0) doc.body.push_back('\n');
+                    doc.body.append(part.body, 0, take);
+                    total_bytes += take;
                 }
                 if (doc.title.empty() && !part.title.empty()) doc.title = part.title;
-                if (!part.headings.empty()) {
+                if (!part.headings.empty() && doc.headings.size() < 65536u) {
                     doc.headings.append(part.headings);
                     doc.headings.push_back(' ');
                 }
@@ -577,8 +602,11 @@ ExtractedDocument extract_pdf_bytes(const std::uint8_t* data, std::size_t len) {
     std::unordered_map<std::uint32_t, std::string> cmap;
     int code_bytes = 1;
 
+    constexpr std::size_t kMaxTotalBytes = 32u * 1024u * 1024u;
+    std::size_t total_decoded = 0;
     std::size_t pos = 0;
     while ((pos = pdf.find("stream", pos)) != std::string::npos) {
+        if (total_decoded >= kMaxTotalBytes) break;
         if (pos > 0 && std::isalpha(static_cast<unsigned char>(pdf[pos - 1]))) {
             pos += 6;
             continue;
@@ -600,18 +628,20 @@ ExtractedDocument extract_pdf_bytes(const std::uint8_t* data, std::size_t len) {
         const std::size_t dict_start = (pos > 512) ? pos - 512 : 0;
         const std::string dict = pdf.substr(dict_start, pos - dict_start);
         const bool is_flate = dict.find("/FlateDecode") != std::string::npos;
+        const std::size_t budget = std::min<std::size_t>(16u * 1024u * 1024u, kMaxTotalBytes - total_decoded);
         std::string decoded;
         if (is_flate) {
             std::vector<std::uint8_t> infl;
-            if (zlib_inflate(reinterpret_cast<const std::uint8_t*>(pdf.data() + start), slen, infl, 16u * 1024u * 1024u)) {
+            if (zlib_inflate(reinterpret_cast<const std::uint8_t*>(pdf.data() + start), slen, infl, budget)) {
                 decoded.assign(reinterpret_cast<const char*>(infl.data()), infl.size());
-            } else if (deflate_inflate(reinterpret_cast<const std::uint8_t*>(pdf.data() + start), slen, infl, 16u * 1024u * 1024u)) {
+            } else if (deflate_inflate(reinterpret_cast<const std::uint8_t*>(pdf.data() + start), slen, infl, budget)) {
                 decoded.assign(reinterpret_cast<const char*>(infl.data()), infl.size());
             }
-        } else {
+        } else if (slen <= budget) {
             decoded = pdf.substr(start, slen);
         }
         if (!decoded.empty()) {
+            total_decoded += decoded.size();
             if (decoded.find("beginbfchar") != std::string::npos ||
                 decoded.find("beginbfrange") != std::string::npos) {
                 parse_tounicode_cmap(decoded, cmap, code_bytes);
@@ -623,6 +653,7 @@ ExtractedDocument extract_pdf_bytes(const std::uint8_t* data, std::size_t len) {
     }
 
     for (const auto& s : streams) {
+        if (doc.body.size() >= kMaxTotalBytes) break;
         extract_bt_et(s, cmap, code_bytes, doc.body);
     }
     doc.ok = !doc.body.empty();

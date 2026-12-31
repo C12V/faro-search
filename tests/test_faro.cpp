@@ -575,7 +575,7 @@ void test_http_loopback_server_integration() {
 
     const std::string r_html = http_raw_req(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_html.find("200 OK") != std::string::npos, "GET / failed");
-    require(r_html.find("Content-Security-Policy: default-src 'self'") != std::string::npos, "missing CSP");
+    require(r_html.find("Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'") != std::string::npos, "incomplete CSP");
     require(r_html.find("X-Content-Type-Options: nosniff") != std::string::npos, "missing nosniff");
     require(r_html.find("X-Frame-Options: DENY") != std::string::npos, "missing X-Frame-Options");
     require(r_html.find("Referrer-Policy: no-referrer") != std::string::npos, "missing Referrer-Policy");
@@ -585,6 +585,7 @@ void test_http_loopback_server_integration() {
     require(r_css.find("200 OK") != std::string::npos && r_css.find("text/css") != std::string::npos, "GET /app.css failed");
     const std::string r_js = http_raw_req(port, "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_js.find("200 OK") != std::string::npos && r_js.find("application/javascript") != std::string::npos, "GET /app.js failed");
+    require(r_js.find("innerHTML") == std::string::npos, "/app.js must not use innerHTML");
 
     const std::string r_stats = http_raw_req(port, "GET /api/stats HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_stats.find("\"live_docs\":2") != std::string::npos, "/api/stats mismatch");
@@ -594,13 +595,199 @@ void test_http_loopback_server_integration() {
 
     const std::string r_doc = http_raw_req(port, "GET /api/doc?id=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_doc.find("U-Net temporal") != std::string::npos, "/api/doc?id=0 mismatch");
+    const std::string r_neg = http_raw_req(port, "GET /api/doc?id=-0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    require(r_neg.find("400 Bad Request") != std::string::npos, "/api/doc?id=-0 must 400");
+    const std::string r_garb = http_raw_req(port, "GET /api/doc?id=0abc HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    require(r_garb.find("400 Bad Request") != std::string::npos, "/api/doc?id=0abc must 400");
     const std::string r_404 = http_raw_req(port, "GET /api/doc?id=99999 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_404.find("404 Not Found") != std::string::npos, "/api/doc out-of-range must 404");
+    const std::string r_bad_ver = http_raw_req(port, "GET / HTTP/0.9\r\nHost: 127.0.0.1\r\n\r\n");
+    require(r_bad_ver.find("400 Bad Request") != std::string::npos, "bad HTTP version must 400");
     const std::string r_405 = http_raw_req(port, "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     require(r_405.find("405 Method Not Allowed") != std::string::npos, "POST must return 405");
 
     srv.stop();
     th.join();
+}
+
+void write_le32(std::vector<std::uint8_t>& b, std::uint32_t v) {
+    const std::size_t p = b.size();
+    b.resize(p + 4);
+    std::memcpy(b.data() + p, &v, 4);
+}
+
+void write_le64(std::vector<std::uint8_t>& b, std::uint64_t v) {
+    const std::size_t p = b.size();
+    b.resize(p + 8);
+    std::memcpy(b.data() + p, &v, 8);
+}
+
+void write_str_bin(std::vector<std::uint8_t>& b, const std::string& s) {
+    write_le32(b, static_cast<std::uint32_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+}
+
+void write_file_and_expect_reject(const std::string& path, std::vector<std::uint8_t> buf) {
+    const std::uint32_t crc = faro::crc32_ieee(buf.data(), buf.size());
+    write_le32(buf, crc);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.close();
+    faro::BmwIndex idx;
+    std::string err;
+    const bool ok = faro::load_faro_index(path, idx, &err);
+    std::remove(path.c_str());
+    const std::string msg = "crafted .faro must be rejected: " + path;
+    require(!ok, msg.c_str());
+}
+
+void test_zip_wraparound_offset_rejected() {
+    std::uint8_t dummy[64]{};
+    faro::ZipEntry e;
+    e.local_offset = 0xFFFFFFF0u;
+    e.comp_size = 0x20u;
+    std::vector<std::uint8_t> out;
+    std::string err;
+    require(!faro::zip_extract_entry(dummy, sizeof(dummy), e, out, &err), "wraparound local_offset must fail");
+}
+
+void test_faro_oom_and_wraparound_rejected() {
+    {
+        std::vector<std::uint8_t> b = {'F','A','R','O','I','D','X','1'};
+        write_le32(b, faro::kFaroVersion);
+        write_le32(b, 1u);
+        const float avg = 1.0f;
+        std::uint32_t avg_u = 0;
+        std::memcpy(&avg_u, &avg, 4);
+        write_le32(b, avg_u);
+        write_le32(b, 0xFFFFFFFFu);
+        write_le32(b, 0u);
+        write_le32(b, 0u);
+        write_file_and_expect_reject("/tmp/faro_oom.faro", std::move(b));
+    }
+    auto make_one_doc_header = []() {
+        std::vector<std::uint8_t> b = {'F','A','R','O','I','D','X','1'};
+        write_le32(b, faro::kFaroVersion);
+        write_le32(b, 1u);
+        const float avg = 1.0f;
+        std::uint32_t avg_u = 0;
+        std::memcpy(&avg_u, &avg, 4);
+        write_le32(b, avg_u);
+        write_le32(b, 1u);
+        write_str_bin(b, "a.txt");
+        write_str_bin(b, "a");
+        write_str_bin(b, "txt");
+        write_str_bin(b, "body");
+        write_le64(b, 0);
+        write_le64(b, 4);
+        write_le64(b, 1);
+        write_le32(b, 1);
+        b.push_back(0u);
+        return b;
+    };
+    {
+        auto b = make_one_doc_header();
+        write_le32(b, 1u);
+        write_str_bin(b, "tok");
+        write_le32(b, 1u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 1u);
+        write_le32(b, 0u);
+        write_le32(b, 1u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 0xFFFFFF00u);
+        write_le32(b, 0x00000100u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 1u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u);
+        write_file_and_expect_reject("/tmp/faro_wrap.faro", std::move(b));
+    }
+    {
+        auto b = make_one_doc_header();
+        write_le32(b, 1u);
+        write_str_bin(b, "tok");
+        write_le32(b, 1u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 1u);
+        write_le32(b, 0u);
+        write_le32(b, 128u);
+        write_le32(b, 0x3F800000u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u); write_le32(b, 0u);
+        write_le32(b, 0u);
+        write_file_and_expect_reject("/tmp/faro_shortkeys.faro", std::move(b));
+    }
+}
+
+void test_pdf_overflow_and_cmap_inverted_range() {
+    const std::string pdf =
+        "%PDF-1.4\n"
+        "1 0 obj << /Length 90 >> stream\n"
+        "beginbfrange\n<0020> <0010> <0041>\nendbfrange\n"
+        "endstream endobj\n"
+        "2 0 obj << /Length 90 >> stream\n"
+        "BT (ok) -999999999999999999999 (fim) Tj ET\n"
+        "endstream endobj\n%%EOF\n";
+    const auto doc = faro::extract_pdf_bytes(
+        reinterpret_cast<const std::uint8_t*>(pdf.data()), pdf.size());
+    require(doc.ok && doc.body.find("ok") != std::string::npos && doc.body.find("fim") != std::string::npos,
+            "malformed PDF numeric/cmap must not crash");
+}
+
+bool is_valid_utf8(const std::string& s) {
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const auto b0 = static_cast<std::uint8_t>(s[i]);
+        if (b0 < 0x80u) { ++i; continue; }
+        std::size_t need = 0;
+        if ((b0 & 0xE0u) == 0xC0u) need = 2;
+        else if ((b0 & 0xF0u) == 0xE0u) need = 3;
+        else if ((b0 & 0xF8u) == 0xF0u) need = 4;
+        else return false;
+        if (i + need > s.size()) return false;
+        for (std::size_t k = 1; k < need; ++k) {
+            if ((static_cast<std::uint8_t>(s[i + k]) & 0xC0u) != 0x80u) return false;
+        }
+        i += need;
+    }
+    return true;
+}
+
+void test_utf8_preview_and_snippet_mapping() {
+    std::string big_utf8(16383, 'a');
+    big_utf8.append("\xC3\xA3\xC3\xA7xyz");
+    faro::BmwIndex idx;
+    idx.build_from_raw({{"u.txt", "u", "", big_utf8, "txt", 1, 1, 1}});
+    require(is_valid_utf8(idx.doc(0).preview), "preview truncated inside UTF-8 codepoint");
+
+    std::string repeated;
+    for (int i = 0; i < 150; ++i) repeated.append("ação ");
+    repeated.append("ALVO_UNICO_AQUI");
+    const std::string snip = faro::build_snippet(repeated, {"alvo_unico_aqui"}, 120);
+    require(snip.find("ALVO_UNICO_AQUI") != std::string::npos, "snippet missed UTF-8 target term");
+    require(is_valid_utf8(snip), "snippet contains invalid UTF-8");
+}
+
+void test_zlib_trailing_padding_accepted() {
+    const std::string msg = "payload com padding de pdf flatedecode";
+    auto z = faro::zlib_compress_fixed(
+        reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size());
+    z.push_back('\r');
+    z.push_back('\n');
+    z.push_back(' ');
+    std::vector<std::uint8_t> out;
+    std::string err;
+    require(faro::zlib_inflate(z.data(), z.size(), out, 1024, &err), "zlib with trailing padding must succeed");
+    require(std::string(out.begin(), out.end()) == msg, "zlib trailing padding payload mismatch");
 }
 
 }
@@ -642,6 +829,11 @@ int main() {
     run_test("phrase_rejects_non_adjacent_terms", test_phrase_rejects_non_adjacent_terms);
     run_test("symspell_boundary_safety", test_symspell_boundary_safety);
     run_test("http_loopback_server_integration", test_http_loopback_server_integration);
+    run_test("zip_wraparound_offset_rejected", test_zip_wraparound_offset_rejected);
+    run_test("faro_oom_and_wraparound_rejected", test_faro_oom_and_wraparound_rejected);
+    run_test("pdf_overflow_and_cmap_inverted_range", test_pdf_overflow_and_cmap_inverted_range);
+    run_test("utf8_preview_and_snippet_mapping", test_utf8_preview_and_snippet_mapping);
+    run_test("zlib_trailing_padding_accepted", test_zlib_trailing_padding_accepted);
     std::cout << "Passed " << g_passed << " tests.\n";
     return 0;
 }

@@ -3,8 +3,13 @@
 #include "faro/bmw_index.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
+#include <queue>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace faro {
 
@@ -30,6 +35,9 @@ private:
     int listen_fd_ = -1;
     std::uint16_t bound_port_ = 0;
     std::atomic<bool> running_{false};
+    std::mutex q_mtx_;
+    std::condition_variable q_cv_;
+    std::queue<int> conn_q_;
 };
 
 std::string json_escape(const std::string& s);

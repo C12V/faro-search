@@ -1,6 +1,7 @@
 #include "faro/storage.hpp"
 #include "faro/crc.hpp"
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -43,7 +44,8 @@ struct Reader {
     std::size_t len = 0;
     std::size_t pos = 0;
 
-    bool need(std::size_t n) const noexcept { return pos + n <= len && pos + n >= pos; }
+    std::size_t remaining() const noexcept { return pos <= len ? (len - pos) : 0u; }
+    bool need(std::size_t n) const noexcept { return pos <= len && n <= len - pos; }
     bool rd_u8(std::uint8_t& v) noexcept { if (!need(1)) return false; v = data[pos++]; return true; }
     bool rd_u32(std::uint32_t& v) noexcept { if (!need(4)) return false; std::memcpy(&v, data + pos, 4); pos += 4; return true; }
     bool rd_u64(std::uint64_t& v) noexcept { if (!need(8)) return false; std::memcpy(&v, data + pos, 8); pos += 8; return true; }
@@ -174,8 +176,13 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
     std::uint32_t version = 0, live = 0, doc_cnt = 0;
     float avg_dl = 1.0f;
     if (!r.rd_u32(version) || version != kFaroVersion || !r.rd_u32(live) ||
-        !r.rd_f32(avg_dl) || !r.rd_u32(doc_cnt)) {
+        !r.rd_f32(avg_dl) || !r.rd_u32(doc_cnt) ||
+        !std::isfinite(avg_dl) || avg_dl < 0.0f) {
         if (err) *err = "invalid .faro header or version";
+        return false;
+    }
+    if (doc_cnt > r.remaining() / 45u) {
+        if (err) *err = "invalid document count exceeds file size";
         return false;
     }
 
@@ -192,7 +199,7 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
     }
 
     std::uint32_t vocab_cnt = 0;
-    if (!r.rd_u32(vocab_cnt)) {
+    if (!r.rd_u32(vocab_cnt) || vocab_cnt > r.remaining() / 32u) {
         if (err) *err = "corrupted postings count";
         return false;
     }
@@ -203,7 +210,10 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
         PostingList pl;
         std::uint32_t bcnt = 0;
         if (!r.rd_str(term) || !r.rd_u32(pl.df) || !r.rd_f32(pl.idf) ||
-            !r.rd_f32(pl.term_max_score) || !r.rd_u32(bcnt)) {
+            !r.rd_f32(pl.term_max_score) || !r.rd_u32(bcnt) ||
+            !std::isfinite(pl.idf) || pl.idf < 0.0f ||
+            !std::isfinite(pl.term_max_score) || pl.term_max_score < 0.0f ||
+            bcnt > r.remaining() / 44u) {
             if (err) *err = "corrupted posting list header";
             return false;
         }
@@ -218,7 +228,10 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
                 if (err) *err = "corrupted BMW block header";
                 return false;
             }
-            if (blk.max_doc_id >= doc_cnt || blk.count == 0 || blk.count > kBmwBlockSize) {
+            const std::uint32_t min_keys = (blk.count + 3u) / 4u;
+            if (blk.max_doc_id >= doc_cnt || blk.count == 0 || blk.count > kBmwBlockSize ||
+                !std::isfinite(blk.block_max_score) || blk.block_max_score < 0.0f ||
+                blk.doc_keys_len < min_keys || blk.tf_keys_len < min_keys) {
                 if (err) *err = "BMW block metadata out of range";
                 return false;
             }
@@ -229,10 +242,14 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
             return false;
         }
         for (const auto& blk : pl.blocks) {
-            if (blk.doc_keys_off + blk.doc_keys_len > pl.doc_keys.size() ||
-                blk.doc_data_off + blk.doc_data_len > pl.doc_data.size() ||
-                blk.tf_keys_off + blk.tf_keys_len > pl.tf_keys.size() ||
-                blk.tf_data_off + blk.tf_data_len > pl.tf_data.size()) {
+            const auto fits = [](std::uint32_t off, std::uint32_t len, std::size_t sz) noexcept {
+                return static_cast<std::size_t>(off) <= sz &&
+                       static_cast<std::size_t>(len) <= sz - static_cast<std::size_t>(off);
+            };
+            if (!fits(blk.doc_keys_off, blk.doc_keys_len, pl.doc_keys.size()) ||
+                !fits(blk.doc_data_off, blk.doc_data_len, pl.doc_data.size()) ||
+                !fits(blk.tf_keys_off, blk.tf_keys_len, pl.tf_keys.size()) ||
+                !fits(blk.tf_data_off, blk.tf_data_len, pl.tf_data.size())) {
                 if (err) *err = "BMW block slice exceeds buffer";
                 return false;
             }
@@ -241,7 +258,7 @@ bool load_faro_index(const std::string& path, BmwIndex& idx, std::string* err) {
     }
 
     std::uint32_t trig_cnt = 0;
-    if (!r.rd_u32(trig_cnt)) {
+    if (!r.rd_u32(trig_cnt) || trig_cnt > r.remaining() / 8u) {
         if (err) *err = "corrupted trigram table count";
         return false;
     }
